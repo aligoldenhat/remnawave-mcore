@@ -64,6 +64,7 @@ type registry struct {
 	mu       sync.Mutex
 	inbounds map[string]*vlessInbound
 	counters map[string]*counter
+	outbounds map[string]*counter
 	sessions map[string]map[*session]struct{}
 }
 
@@ -71,6 +72,7 @@ func newRegistry() *registry {
 	return &registry{
 		inbounds: map[string]*vlessInbound{},
 		counters: map[string]*counter{},
+		outbounds: map[string]*counter{},
 		sessions: map[string]map[*session]struct{}{},
 	}
 }
@@ -158,11 +160,33 @@ type traffic struct {
 	Downlink int64 `json:"downlink"`
 }
 
+// outbound returns the counter for an outbound, creating it on first use.
+func (r *registry) outbound(name string) *counter {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c := r.outbounds[name]
+	if c == nil {
+		c = &counter{}
+		r.outbounds[name] = c
+	}
+	return c
+}
+
+func (r *registry) drainOutbounds(reset bool) map[string]traffic {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return snapshot(r.outbounds, reset)
+}
+
 func (r *registry) drain(reset bool) map[string]traffic {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return snapshot(r.counters, reset)
+}
+
+func snapshot(counters map[string]*counter, reset bool) map[string]traffic {
 	out := map[string]traffic{}
-	for name, c := range r.counters {
+	for name, c := range counters {
 		var t traffic
 		if reset {
 			t = traffic{c.uplink.Swap(0), c.downlink.Swap(0)}
@@ -201,6 +225,9 @@ func (r *registry) api() http.Handler {
 	})
 	mux.HandleFunc("/stats", func(w http.ResponseWriter, req *http.Request) {
 		reply(w, r.drain(req.URL.Query().Get("reset") == "true"))
+	})
+	mux.HandleFunc("/outbounds", func(w http.ResponseWriter, req *http.Request) {
+		reply(w, r.drainOutbounds(req.URL.Query().Get("reset") == "true"))
 	})
 	mux.HandleFunc("/online", func(w http.ResponseWriter, req *http.Request) { reply(w, r.online()) })
 	mux.HandleFunc("/sessions", func(w http.ResponseWriter, req *http.Request) {

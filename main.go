@@ -224,6 +224,7 @@ func main() {
 	executor.ApplyConfig(cfg, true)
 
 	reg := newRegistry()
+	wrapOutbounds(reg)
 	for _, spec := range managed {
 		if err := serve(reg, spec, tunnel.Tunnel); err != nil {
 			log.Fatal(err)
