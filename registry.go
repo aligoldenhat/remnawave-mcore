@@ -15,13 +15,17 @@ import (
 	"github.com/metacubex/mihomo/listener/sing_vless"
 
 	"github.com/metacubex/http"
+	"github.com/metacubex/yamux"
 )
 
 // counter outlives the sessions that feed it, so closing a connection never
 // loses bytes. uplink is client to server.
 type counter struct{ uplink, downlink atomic.Int64 }
 
+func (s *session) YamuxIdlePolicy() *yamux.IdlePolicy { return s.idle }
+
 type session struct {
+	idle     *yamux.IdlePolicy
 	net.Conn // only net.Conn: nothing may unwrap past the counter
 	user     string
 	c        *counter
@@ -44,6 +48,7 @@ func (s *session) Write(b []byte) (int, error) {
 }
 
 type vlessInbound struct {
+	idle       *yamux.IdlePolicy
 	name       string
 	users      map[[16]byte]user
 	newService func(names, uuids []string) *sing_vless.Service[string]
@@ -61,19 +66,19 @@ func (in *vlessInbound) rebuild() {
 }
 
 type registry struct {
-	mu       sync.Mutex
-	inbounds map[string]*vlessInbound
-	counters map[string]*counter
+	mu        sync.Mutex
+	inbounds  map[string]*vlessInbound
+	counters  map[string]*counter
 	outbounds map[string]*counter
-	sessions map[string]map[*session]struct{}
+	sessions  map[string]map[*session]struct{}
 }
 
 func newRegistry() *registry {
 	return &registry{
-		inbounds: map[string]*vlessInbound{},
-		counters: map[string]*counter{},
+		inbounds:  map[string]*vlessInbound{},
+		counters:  map[string]*counter{},
 		outbounds: map[string]*counter{},
-		sessions: map[string]map[*session]struct{}{},
+		sessions:  map[string]map[*session]struct{}{},
 	}
 }
 
@@ -99,7 +104,7 @@ func (r *registry) open(in *vlessInbound, id [16]byte, raw net.Conn) (*session, 
 		c = &counter{}
 		r.counters[u.Username] = c
 	}
-	s := &session{Conn: raw, user: u.Username, c: c, inbound: in.name, born: time.Now()}
+	s := &session{idle: in.idle, Conn: raw, user: u.Username, c: c, inbound: in.name, born: time.Now()}
 	if r.sessions[u.Username] == nil {
 		r.sessions[u.Username] = map[*session]struct{}{}
 	}
@@ -240,6 +245,15 @@ func (r *registry) api() http.Handler {
 			}
 		}
 		sort.Strings(out)
+		reply(w, out)
+	})
+	mux.HandleFunc("/yamux", func(w http.ResponseWriter, req *http.Request) {
+		out := make(map[string]yamux.IdleStats)
+		for name, in := range r.inbounds {
+			if in.idle != nil {
+				out[name] = in.idle.Stats()
+			}
+		}
 		reply(w, out)
 	})
 	mux.HandleFunc("/mem", func(w http.ResponseWriter, req *http.Request) {

@@ -19,6 +19,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	N "github.com/metacubex/mihomo/common/net"
@@ -32,6 +33,7 @@ import (
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/sing/common/metadata"
+	"github.com/metacubex/yamux"
 	"gopkg.in/yaml.v3"
 )
 
@@ -41,12 +43,13 @@ type user struct {
 }
 
 type listenerSpec struct {
-	Name   string `yaml:"name"`
-	Type   string `yaml:"type"`
-	Listen string `yaml:"listen"`
-	Port   string `yaml:"port"`
-	WsPath string `yaml:"ws-path"`
-	XHTTP  struct {
+	YamuxIdleTimeout time.Duration `yaml:"-"`
+	Name             string        `yaml:"name"`
+	Type             string        `yaml:"type"`
+	Listen           string        `yaml:"listen"`
+	Port             string        `yaml:"port"`
+	WsPath           string        `yaml:"ws-path"`
+	XHTTP            struct {
 		Path string `yaml:"path"`
 		Host string `yaml:"host"`
 		Mode string `yaml:"mode"`
@@ -83,6 +86,7 @@ func (c clientConn) RemoteAddr() net.Addr { return c.remote }
 
 func serve(reg *registry, spec listenerSpec, tun C.Tunnel) error {
 	in := reg.inbound(spec.Name)
+	in.idle = yamux.NewIdlePolicy(spec.YamuxIdleTimeout)
 	handler, err := sing.NewListenerHandler(sing.ListenerConfig{
 		Tunnel:    tun,
 		Type:      C.VLESS,
@@ -173,7 +177,37 @@ func serve(reg *registry, spec listenerSpec, tun C.Tunnel) error {
 	return nil
 }
 
-
+// The node forwards native Mihomo options but generates the listeners itself.
+// Consume this extension before passing the remaining options to Mihomo.
+func applyIdleTimeouts(doc map[string]any, managed []listenerSpec) error {
+	const key = "yamux-idle-timeouts"
+	raw, ok := doc[key]
+	if !ok {
+		return nil
+	}
+	values, ok := raw.(map[string]any)
+	if !ok {
+		return fmt.Errorf("%s must map listener names to durations", key)
+	}
+	targets := make(map[string]*listenerSpec)
+	for i := range managed {
+		targets[managed[i].Name] = &managed[i]
+	}
+	for tag, v := range values {
+		spec := targets[tag]
+		if spec == nil {
+			return fmt.Errorf("%s: unknown managed listener %q", key, tag)
+		}
+		text, ok := v.(string)
+		timeout, err := time.ParseDuration(text)
+		if !ok || err != nil || timeout < 0 || (timeout > 0 && timeout < time.Second) {
+			return fmt.Errorf("%s.%s must be a duration of at least 1s or 0s", key, tag)
+		}
+		spec.YamuxIdleTimeout = timeout
+	}
+	delete(doc, key)
+	return nil
+}
 
 func main() {
 	configPath := flag.String("f", "config.yaml", "native Mihomo YAML")
@@ -208,6 +242,9 @@ func main() {
 		} else {
 			rest = append(rest, item)
 		}
+	}
+	if err := applyIdleTimeouts(doc, managed); err != nil {
+		log.Fatal(err)
 	}
 	doc["listeners"] = rest
 	stripped, err := yaml.Marshal(doc)
